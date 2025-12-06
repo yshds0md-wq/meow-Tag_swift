@@ -2,70 +2,74 @@ import SwiftUI
 import CoreBluetooth
 import AVFoundation
 import AudioToolbox
-import Speech
+import UIKit
 
-// ───────── 設定 ─────────
-private let targetPeripheralName = "meow-Tag"
+// MARK: - 設定
+private let targetPeripheralNamePrefix = "" // 何でも受ける。必要なら "tama","maru","jiji" を含む名前だけ等に変更
 private let serviceUUID = CBUUID(string: "12345678-1234-1234-1234-1234567890AB")
 private let charUUID    = CBUUID(string: "ABCDEFAB-1234-5678-90AB-ABCDEFABCDEF")
-private let writeAckTimeout: TimeInterval = 1.0
 private let timeResyncInterval: TimeInterval = 10 * 60
-// ───────────────────────
 
-// MARK: - TagType
+// MARK: - TagType（アイコン名はアセット名と一致させる）
 enum TagType: UInt8, CaseIterable {
-    case A = 0, B = 1, C = 2, D = 3
-    case unknown = 255
+    case A = 1, B = 2, C = 3, D = 4
+    case unknown = 0
 
     var iconName: String {
         switch self {
-        case .A: return "IconA"
-        case .B: return "IconB"
-        case .C: return "IconC"
-        case .D: return "IconD"
-        default: return "TagIcon"
+        case .A: return "Tama"
+        case .B: return "Saba" // 予備（必要なら別名）
+        case .C: return "Maru"
+        case .D: return "Jiji"
+        case .unknown: return "TagIcon"
         }
     }
     var label: String {
         switch self {
-        case .A: return "Tama is right there!!"
-        case .B: return "type-B"
-        case .C: return "type-C"
-        case .D: return "type-D"
-        default: return "unknown"
+        case .A: return "Tama\nis right there!!"
+        case .C: return "Maru\nis right there!!"
+        case .D: return "Jiji\nis right there!!"
+        case .B: return "Saba\nis right there!!"
+        case .unknown: return "unknown"
         }
+    
     }
 }
 
-// MARK: - CommandPayload
+// MARK: - コマンド
 enum CommandPayload {
-    case ascii1Newline           // /test1.mp3
-    case play2                   // /test2.mp3
+    case ascii1Newline   // test1.mp3 用
+    case play2           // test2.mp3 用
     case timeSync
     case suppressAuto(seconds: UInt16)
 
     var data: Data {
         switch self {
-        case .ascii1Newline: return Data("1\n".utf8)
-        case .play2:         return Data("2\n".utf8)
+        case .ascii1Newline:
+            return Data([0x01])        // ★ 1バイトコマンド
+
+        case .play2:
+            return Data([0x02])        // ★ 1バイトコマンド
+
         case .timeSync:
-            var d = Data([0x54]) // 'T'
+            var d = Data([0x54])
             var secs = Int64(Date().timeIntervalSince1970).bigEndian
             var tzMin = Int16(TimeZone.current.secondsFromGMT()/60).bigEndian
             withUnsafeBytes(of: &secs) { d.append(contentsOf: $0) }
             withUnsafeBytes(of: &tzMin) { d.append(contentsOf: $0) }
             return d
-        case .suppressAuto(let seconds):
-            var d = Data([0x53]) // 'S'
-            let s: UInt16 = seconds == 0 ? 60 : seconds
-            var be = Int16(bitPattern: s).bigEndian
+
+        case .suppressAuto(let s):
+            var d = Data([0x53])
+            let sec: UInt16 = s == 0 ? 60 : s
+            var be = Int16(bitPattern: sec).bigEndian
             withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
             return d
         }
     }
 }
 
-// MARK: - Discovered Device
+// MARK: - 構造体
 struct DiscoveredDevice: Identifiable {
     let id: UUID
     var name: String
@@ -73,18 +77,20 @@ struct DiscoveredDevice: Identifiable {
     var type: TagType
 }
 
-// MARK: - BLE ViewModel（複数接続 + 常時スキャン）
+// MARK: - ユーティリティ（アセット存在検知）
+private func assetExists(_ name: String) -> Bool { UIImage(named: name) != nil }
+private func resolveIconName(for type: TagType) -> String {
+    let n = type.iconName
+    return assetExists(n) ? n : "TagIcon"
+}
+
+// MARK: - BLE VM
 final class BLEVM: NSObject, ObservableObject, CBCentralManagerDelegate, CBPeripheralDelegate {
-    @Published var devices: [DiscoveredDevice] = []
-    // id -> (Peripheral, writeChar, type, rssi)
     @Published var connections: [UUID: (peripheral: CBPeripheral, writeChar: CBCharacteristic?, type: TagType, rssi: Int)] = [:]
 
     private var central: CBCentralManager!
-    private var deviceMap: [UUID: DiscoveredDevice] = [:]
     private var timeResyncTimers: [UUID: Timer] = [:]
     private var rssiPollTimers: [UUID: Timer] = [:]
-
-    // ★ 追加: ミュート指示の連投タイマーと締切
     private var burstTimers: [UUID: Timer] = [:]
     private var burstDeadline: [UUID: Date] = [:]
 
@@ -95,69 +101,91 @@ final class BLEVM: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
 
     func startScanIfPossible() {
         guard central.state == .poweredOn else { return }
-        central.scanForPeripherals(withServices: nil,
+        central.scanForPeripherals(withServices: [serviceUUID],
                                    options: [CBCentralManagerScanOptionAllowDuplicatesKey: true])
     }
 
-    // MARK: Central Delegate
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         if central.state == .poweredOn { startScanIfPossible() }
     }
 
+    // 名前フィルタ（任意）
+    private func isTarget(peripheral: CBPeripheral, advertisementData: [String: Any]) -> Bool {
+        if let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) {
+            if targetPeripheralNamePrefix.isEmpty || advName.lowercased().contains(targetPeripheralNamePrefix.lowercased()) {
+                return true
+            }
+        }
+        if let pname = peripheral.name {
+            if targetPeripheralNamePrefix.isEmpty || pname.lowercased().contains(targetPeripheralNamePrefix.lowercased()) {
+                return true
+            }
+        }
+        if let uuids = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID],
+           uuids.contains(serviceUUID) { return true }
+        return false
+    }
+
+    // 名前 → タイプ（Tama/Maru/Jiji）
+    private func tagTypeFromName(_ name: String) -> TagType {
+        let s = name.lowercased()
+        if s.contains("tama") { return .A }
+        if s.contains("saba") { return .B }
+        if s.contains("maru") { return .C }
+        if s.contains("jiji") { return .D }
+        return .unknown
+    }
+
+    // 発見
     func centralManager(_ central: CBCentralManager,
                         didDiscover peripheral: CBPeripheral,
                         advertisementData: [String : Any],
-                        rssi RSSI: NSNumber) {
-        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
-        let name = peripheral.name ?? advName ?? "Unknown"
-        guard name.contains(targetPeripheralName) else { return }
+                        rssi RSSI: NSNumber)
+    {
+        guard isTarget(peripheral: peripheral, advertisementData: advertisementData) else { return }
 
-        // ManufacturerData 4バイト目でタイプ判定
-        var type: TagType = .unknown
-        if let md = advertisementData[CBAdvertisementDataManufacturerDataKey] as? Data, md.count >= 4 {
-            type = TagType(rawValue: md[3]) ?? .unknown
-        }
+        let name = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)
+                    ?? peripheral.name ?? "meow-Tag"
 
-        // RSSI 平滑化
-        let newRSSI = RSSI.intValue
-        let prev = deviceMap[peripheral.identifier]?.rssi ?? newRSSI
-        let smoothed = Int(Double(prev) * 0.7 + Double(newRSSI) * 0.3)
+        // 名前のみでタイプ決定（MDは使わない）
+        let type = tagTypeFromName(name)
 
-        deviceMap[peripheral.identifier] = DiscoveredDevice(id: peripheral.identifier, name: name, rssi: smoothed, type: type)
-        devices = deviceMap.values.sorted { $0.rssi > $1.rssi }
-
-        // 未接続なら自動接続
+        // 接続レコードが未作成なら作る
         if connections[peripheral.identifier] == nil {
             connect(peripheral, as: type)
+        } else if var conn = connections[peripheral.identifier], type != .unknown {
+            conn.type = type
+            connections[peripheral.identifier] = conn
         }
     }
 
-    // MARK: Connect
     private func connect(_ peripheral: CBPeripheral, as type: TagType) {
         peripheral.delegate = self
-        // 追加される瞬間に UI へ出すため、先に辞書へ反映
         withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
             connections[peripheral.identifier] = (peripheral, nil, type, -127)
         }
         central.connect(peripheral, options: nil)
-        // スキャンは止めない（他タグも見つけ続ける）
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
         peripheral.discoverServices([serviceUUID])
 
-        // RSSI監視
+        // RSSIポーリング
         rssiPollTimers[peripheral.identifier]?.invalidate()
         rssiPollTimers[peripheral.identifier] = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak peripheral] _ in
             peripheral?.readRSSI()
         }
     }
 
+    func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            self.central.connect(peripheral, options: nil)
+        }
+    }
+
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         rssiPollTimers[peripheral.identifier]?.invalidate()
         timeResyncTimers[peripheral.identifier]?.invalidate()
-
-        // ★ 連投タイマーも停止・破棄
         burstTimers[peripheral.identifier]?.invalidate()
         burstTimers.removeValue(forKey: peripheral.identifier)
         burstDeadline.removeValue(forKey: peripheral.identifier)
@@ -165,26 +193,28 @@ final class BLEVM: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         withAnimation(.spring(response: 0.28, dampingFraction: 0.9)) {
             connections.removeValue(forKey: peripheral.identifier)
         }
-        devices.removeAll { $0.id == peripheral.identifier }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            self.central.connect(peripheral, options: nil)
+        }
     }
 
-    // MARK: Peripheral Delegate
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        guard let svcs = peripheral.services else { return }
-        for s in svcs where s.uuid == serviceUUID {
+        guard error == nil else { return }
+        for s in (peripheral.services ?? []) where s.uuid == serviceUUID {
             peripheral.discoverCharacteristics([charUUID], for: s)
         }
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        guard let cs = service.characteristics else { return }
-        for c in cs where c.uuid == charUUID {
+        guard error == nil else { return }
+        for c in (service.characteristics ?? []) where c.uuid == charUUID {
             connections[peripheral.identifier]?.writeChar = c
 
             // 接続直後に時刻同期
             send(to: peripheral.identifier, payload: .timeSync, preferWithoutResponse: true)
 
-            // 定期時刻同期
+            // 定期同期
             timeResyncTimers[peripheral.identifier]?.invalidate()
             timeResyncTimers[peripheral.identifier] = Timer.scheduledTimer(withTimeInterval: timeResyncInterval, repeats: true) { [weak self] _ in
                 self?.send(to: peripheral.identifier, payload: .timeSync, preferWithoutResponse: true)
@@ -200,7 +230,7 @@ final class BLEVM: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         connections[peripheral.identifier] = conn
     }
 
-    // MARK: Write
+    // 送信
     func send(to id: UUID, payload: CommandPayload, preferWithoutResponse: Bool) {
         guard let conn = connections[id], let ch = conn.writeChar else { return }
         let data = payload.data
@@ -217,46 +247,24 @@ final class BLEVM: NSObject, ObservableObject, CBCentralManagerDelegate, CBPerip
         }
     }
 
-    // MARK: - ★ 追加：ミュート指示を50秒間連投（0.4秒間隔）
+    // 20秒窓を狙って抑制パケット連打（60秒）
     func muteForNextWindow(to id: UUID) {
-        burstCommand(to: id,
-                     payload: .suppressAuto(seconds: 20), // 次の広告窓で50秒ミュート
-                     duration: 60.0,
-                     every: 0.3)
+        burstCommand(to: id, payload: .suppressAuto(seconds: 20), duration: 60.0, every: 0.3)
     }
 
-    private func burstCommand(to id: UUID,
-                              payload: CommandPayload,
-                              duration: TimeInterval,
-                              every interval: TimeInterval)
-    {
-        // 既存を停止して張り替え
+    private func burstCommand(to id: UUID, payload: CommandPayload, duration: TimeInterval, every interval: TimeInterval) {
         burstTimers[id]?.invalidate()
-
         let deadline = Date().addingTimeInterval(duration)
         burstDeadline[id] = deadline
-
-        // 即時1発（書けるなら）
         send(to: id, payload: payload, preferWithoutResponse: true)
-
-        // 周期送信
         let timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] t in
             guard let self = self else { return }
-            // タグが接続辞書に残っているか確認（切断済なら停止）
             guard self.connections[id] != nil else {
-                t.invalidate()
-                self.burstTimers[id] = nil
-                self.burstDeadline[id] = nil
-                return
+                t.invalidate(); self.burstTimers[id] = nil; self.burstDeadline[id] = nil; return
             }
-            // 締切チェック
             if let dl = self.burstDeadline[id], Date() >= dl {
-                t.invalidate()
-                self.burstTimers[id] = nil
-                self.burstDeadline[id] = nil
-                return
+                t.invalidate(); self.burstTimers[id] = nil; self.burstDeadline[id] = nil; return
             }
-            // 送信（特性未取得なら何もしないが、接続が保たれていれば取得後に送れる）
             self.send(to: id, payload: payload, preferWithoutResponse: true)
         }
         burstTimers[id] = timer
@@ -270,62 +278,98 @@ struct ContentView: View {
     var body: some View {
         ZStack {
             Color.white.ignoresSafeArea()
-            VStack(spacing: 18) {
-                Spacer(minLength: 0)
-
-                if ble.connections.isEmpty {
-                    VStack(spacing: 14) {
-                        ProgressView()
-                        WavyText("meow-Tag を探しています…")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundColor(.black.opacity(0.8))
-                            .padding(.top, 4)
-                    }
-                    .padding(.top, 48)
-                    .transition(.opacity)
-                } else if ble.connections.count == 1, let conn = ble.connections.values.first {
-                    TagCard(conn: conn,
-                            send: { payload in
-                                ble.send(to: conn.peripheral.identifier, payload: payload, preferWithoutResponse: true)
-                            },
-                            onMute: {
-                                ble.muteForNextWindow(to: conn.peripheral.identifier)
-                            })
-                    .frame(maxWidth: 260)
-                    .transition(.asymmetric(insertion: .scale(scale: 0.85).combined(with: .opacity),
-                                            removal: .opacity))
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 140), spacing: 16)], spacing: 16) {
-                        ForEach(Array(ble.connections.values), id: \.peripheral.identifier) { conn in
-                            TagCard(conn: conn,
-                                    send: { payload in
-                                        ble.send(to: conn.peripheral.identifier, payload: payload, preferWithoutResponse: true)
-                                    },
-                                    onMute: {
-                                        ble.muteForNextWindow(to: conn.peripheral.identifier)
-                                    })
-                            .transition(.asymmetric(insertion: .scale(scale: 0.85).combined(with: .opacity),
-                                                    removal: .opacity))
-                        }
-                    }
-                    .padding(.horizontal, 8)
+            if ble.connections.isEmpty {
+                VStack(spacing: 14) {
+                    ProgressView()
+                    WavyText("meow-Tag を探しています…")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(.black.opacity(0.8))
+                        .padding(.top, 4)
                 }
-
-                Spacer(minLength: 0)
-                Color.clear.frame(height: 24)
+                .padding(.top, 48)
+            } else {
+                let conns = Array(ble.connections.values)
+                    .sorted { $0.peripheral.identifier.uuidString < $1.peripheral.identifier.uuidString }
+                if conns.count == 1, let conn = conns.first {
+                    VStack {
+                        Spacer(minLength: 0)
+                        TagCard(conn: conn,
+                                send: { payload in
+                                    ble.send(to: conn.peripheral.identifier, payload: payload, preferWithoutResponse: true)
+                                },
+                                onMute: {
+                                    ble.muteForNextWindow(to: conn.peripheral.identifier)
+                                })
+                        .frame(maxWidth: 260)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal)
+                } else {
+                    SlotBoard(conns: conns.prefix(4).map { $0 }) { conn, payload in
+                        ble.send(to: conn.peripheral.identifier, payload: payload, preferWithoutResponse: true)
+                    } onMute: { conn in
+                        ble.muteForNextWindow(to: conn.peripheral.identifier)
+                    }
+                    .padding(.horizontal, 10)
+                }
             }
-            .padding(.horizontal)
-            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: ble.connections.map { $0.key })
         }
         .onAppear { ble.startScanIfPossible() }
     }
 }
 
-// MARK: - TagCard（RippleViewをトリミングせず、ふわっと外まで広げる）
+struct SlotBoard: View {
+    typealias Conn = (peripheral: CBPeripheral, writeChar: CBCharacteristic?, type: TagType, rssi: Int)
+    let conns: [Conn]
+    var send: (_ conn: Conn, _ payload: CommandPayload) -> Void
+    var onMute: (_ conn: Conn) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let size = geo.size
+            let centers = slotCenters(in: size, count: min(conns.count, 4))
+            let iconSize = suggestedIconSize(for: size, count: conns.count)
+            ZStack {
+                ForEach(Array(conns.enumerated()), id: \.element.peripheral.identifier) { (idx, conn) in
+                    TagCard(conn: conn,
+                            send: { payload in send(conn, payload) },
+                            onMute: { onMute(conn) })
+                    .frame(width: iconSize, height: iconSize)
+                    .position(centers[min(idx, centers.count-1)])
+                }
+            }
+        }
+    }
+
+    private func slotCenters(in size: CGSize, count: Int) -> [CGPoint] {
+        let w = size.width, h = size.height
+        switch count {
+        case 1: return [CGPoint(x: w*0.5, y: h*0.5)]
+        case 2: return [CGPoint(x: w*0.25, y: h*0.5), CGPoint(x: w*0.75, y: h*0.5)]
+        case 3: return [CGPoint(x: w*0.25, y: h*0.25), CGPoint(x: w*0.75, y: h*0.25), CGPoint(x: w*0.50, y: h*0.75)]
+        default:
+            return [CGPoint(x: w*0.25, y: h*0.25),
+                    CGPoint(x: w*0.75, y: h*0.25),
+                    CGPoint(x: w*0.25, y: h*0.75),
+                    CGPoint(x: w*0.75, y: h*0.75)]
+        }
+    }
+
+    private func suggestedIconSize(for size: CGSize, count: Int) -> CGFloat {
+        let d = min(size.width, size.height)
+        switch count {
+        case 1: return min(260, d * 0.42)
+        case 2: return d * 0.34
+        case 3: return d * 0.30
+        default: return d * 0.28
+        }
+    }
+}
+
 struct TagCard: View {
     let conn: (peripheral: CBPeripheral, writeChar: CBCharacteristic?, type: TagType, rssi: Int)
     var send: (CommandPayload) -> Void
-    var onMute: () -> Void   // ★ 追加：ミュート用ハンドラ
+    var onMute: () -> Void
 
     @State private var isRippling = false
     @State private var repeatTimer: Timer? = nil
@@ -334,20 +378,16 @@ struct TagCard: View {
     var body: some View {
         VStack(spacing: 10) {
             ZStack {
-                // アイコン本体
-                Image(conn.type.iconName)
+                let iconName = resolveIconName(for: conn.type)
+                Image(iconName)
                     .resizable()
                     .scaledToFit()
                     .frame(width: 160, height: 160)
                     .shadow(color: .black.opacity(0.08), radius: 7, x: 0, y: 6)
-                    .accessibilityLabel("\(conn.type.label)")
-
-                // ★ トリミングなし：波紋が外側まで広がる
                 if isRippling {
                     RippleView()
-                        .frame(width: 150, height: 150) // ← アイコンより大きく（広がり調整）
+                        .frame(width: 150, height: 150)
                         .allowsHitTesting(false)
-                        .transition(.opacity)
                 }
             }
             .frame(width: 160, height: 160)
@@ -361,65 +401,50 @@ struct TagCard: View {
                 TapGesture().onEnded { toggleRipple() }
             )
 
-            // ラベル
             Text(conn.type.label)
                 .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(.black.opacity(0.85))
+                .multilineTextAlignment(.center)  // 中央揃え
+                .lineLimit(2)                     // 2行まで表示
+                .fixedSize(horizontal: false, vertical: true) // 高さ方向には縮めない
 
-            // 個別ミュート（50秒連投開始）
             Button {
                 hapticsSoft.impactOccurred()
                 onMute()
             } label: {
-                Text("🤫(mute)")
+                Text("🤫")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(.white)
                     .padding(.horizontal, 18).padding(.vertical, 8)
                     .background(Color.black.opacity(0.9))
                     .clipShape(Capsule())
             }
-            .disabled(conn.writeChar == nil) // 取得前は押せても無駄なので無効化
+            .disabled(conn.writeChar == nil)
         }
-        .onDisappear {
-            stopRepeating()
-            isRippling = false
-        }
+        .onDisappear { stopRepeating(); isRippling = false }
     }
 
-    // MARK: - Ripple制御
     private func startRippleAndRepeating() {
         hapticsSoft.impactOccurred()
         if !isRippling { isRippling = true }
         startRepeating()
     }
-
     private func toggleRipple() {
-        if isRippling {
-            isRippling = false
-            stopRepeating()
-        } else {
-            isRippling = true
-            startRepeating()
-        }
+        if isRippling { isRippling = false; stopRepeating() }
+        else { isRippling = true; startRepeating() }
     }
-
     private func startRepeating() {
         repeatTimer?.invalidate()
         repeatTimer = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) { _ in
-            if isRippling {
-                send(.ascii1Newline)
-            }
+            if isRippling { send(.ascii1Newline) }
         }
     }
-
     private func stopRepeating() {
         repeatTimer?.invalidate()
         repeatTimer = nil
     }
 }
 
-
-// MARK: - 波紋アニメ（ベースサイズ内に収まる描画）
 struct RippleView: View {
     @State private var animate = false
     var body: some View {
@@ -444,36 +469,23 @@ struct RippleView: View {
     }
 }
 
-
-// MARK: - ウェーブするテキスト（改良版）
 struct WavyText: View {
     let text: String
     @State private var phase: CGFloat = 0
-
     init(_ text: String) { self.text = text }
-
     var body: some View {
         TimelineView(.animation) { timeline in
             let date = timeline.date.timeIntervalSinceReferenceDate
-            let speed: CGFloat = 2.5    // 波の進行速度
-            let wavelength: CGFloat = 0.55 // 文字ごとの波のずれ
-            let amplitude: CGFloat = 6   // 振幅（上下の高さ）
+            let speed: CGFloat = 2.5, wavelength: CGFloat = 0.55, amplitude: CGFloat = 6
             let localPhase = phase + CGFloat(date) * speed
-
             HStack(spacing: 0) {
                 ForEach(Array(text.enumerated()), id: \.offset) { idx, ch in
                     let offsetY = sin(localPhase + CGFloat(idx) * wavelength) * amplitude
-                    Text(String(ch))
-                        .baselineOffset(offsetY)
+                    Text(String(ch)).baselineOffset(offsetY)
                 }
             }
             .animation(.linear(duration: 0.02), value: phase)
         }
-        .onAppear {
-            // 継続的にphaseを進める
-            withAnimation(.linear(duration: 2.0).repeatForever(autoreverses: false)) {
-                phase += .pi * 2
-            }
-        }
+        .onAppear { withAnimation(.linear(duration: 2.0).repeatForever(autoreverses: false)) { phase += .pi * 2 } }
     }
 }
